@@ -1,0 +1,43 @@
+# autossh-k8s-tunnel.service
+# systemd service for persistent SSH tunnel to IIIS K8s API server
+#
+# This tunnel allows oncall-agent to run kubectl commands against the K8s cluster
+# by forwarding localhost:6444 → js.ai.iiis.co → api.ai.iiis.co:6443
+#
+# Prerequisites:
+#   - SSH key: /home/ec2-user/.ssh/iiis_ai
+#   - kubectl config: ~/.kube/config with context weixu-k8s.iiis pointing to localhost:6444
+#
+# Installation:
+#   sudo cp autossh-k8s-tunnel.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable autossh-k8s-tunnel
+#   sudo systemctl start autossh-k8s-tunnel
+#
+# Management:
+#   sudo systemctl status autossh-k8s-tunnel
+#   sudo journalctl -u autossh-k8s-tunnel -f
+#
+[Unit]
+Description=Persistent SSH tunnel to iiis K8s API
+After=network.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ec2-user
+WorkingDirectory=/home/ec2-user
+ExecStart=/usr/bin/autossh -M 0 -N \
+    -o "ServerAliveInterval=30" \
+    -o "ServerAliveCountMax=3" \
+    -o "StrictHostKeyChecking=no" \
+    -i /home/ec2-user/.ssh/iiis_ai \
+    -L 6444:api.ai.iiis.co:6443 \
+    ailab@js.ai.iiis.co -p 9022
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

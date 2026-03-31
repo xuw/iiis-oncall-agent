@@ -1,0 +1,38 @@
+# oncall-agent.service
+# systemd service for IIIS OnCall Agent FastAPI application
+#
+# Installation:
+#   sudo cp oncall-agent.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable oncall-agent
+#   sudo systemctl start oncall-agent
+#
+# Management:
+#   sudo systemctl status oncall-agent
+#   sudo systemctl restart oncall-agent
+#   sudo journalctl -u oncall-agent -f
+#
+[Unit]
+Description=IIIS OnCall Agent
+After=network.target autossh-k8s-tunnel.service
+Wants=autossh-k8s-tunnel.service
+
+[Service]
+Type=simple
+User=ec2-user
+WorkingDirectory=/home/ec2-user/oncall-agent
+Environment="PATH=/home/ec2-user/oncall-agent/venv/bin:/usr/local/bin:/usr/bin"
+EnvironmentFile=/home/ec2-user/oncall-agent/.env
+ExecStart=/home/ec2-user/oncall-agent/venv/bin/uvicorn app:app \
+    --host 0.0.0.0 \
+    --port 9445 \
+    --ssl-keyfile /etc/letsencrypt/live/p0.ai.iiis.co/privkey.pem \
+    --ssl-certfile /etc/letsencrypt/live/p0.ai.iiis.co/fullchain.pem \
+    --log-level info
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
