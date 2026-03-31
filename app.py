@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, Depends, BackgroundTasks, Header, Request
+from fastapi import FastAPI, HTTPException, Depends, BackgroundTasks, Header, Request, Query
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 import asyncio
 import logging
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from config import settings
 import database as db
@@ -34,6 +34,9 @@ logger = logging.getLogger(__name__)
 ticket_queue = asyncio.Queue()
 worker_task = None
 
+# --- #11: In-memory rate limiting store {email: [timestamps]} ---
+_rate_limit_store: dict[str, list[float]] = {}
+
 
 async def agent_worker():
     """Background worker that processes tickets from queue"""
@@ -45,15 +48,44 @@ async def agent_worker():
             logger.info(f"Worker processing ticket {ticket_id}")
             
             try:
-                await agent.handle_ticket(ticket_id)
+                # #10: Wrap with timeout
+                await asyncio.wait_for(
+                    agent.handle_ticket(ticket_id),
+                    timeout=settings.ticket_timeout
+                )
                 
                 # Send result email
                 ticket = await db.get_ticket(ticket_id)
                 if ticket:
                     await send_result_email(ticket)
             
+            except asyncio.TimeoutError:
+                # #10: On timeout, escalate the ticket
+                logger.warning(f"Ticket {ticket_id} timed out after {settings.ticket_timeout}s")
+                try:
+                    await db.update_ticket_status(
+                        ticket_id, "escalated",
+                        f"Agent 处理超时 ({settings.ticket_timeout}s)，需要人工介入"
+                    )
+                    ticket = await db.get_ticket(ticket_id)
+                    if ticket:
+                        await send_result_email(ticket)
+                except Exception as e:
+                    logger.exception(f"Failed to escalate timed-out ticket {ticket_id}")
+
             except Exception as e:
+                # #9: On exception, escalate the ticket with error message
                 logger.exception(f"Error processing ticket {ticket_id}")
+                try:
+                    await db.update_ticket_status(
+                        ticket_id, "escalated",
+                        f"Agent 执行异常: {str(e)}"
+                    )
+                    ticket = await db.get_ticket(ticket_id)
+                    if ticket:
+                        await send_result_email(ticket)
+                except Exception as inner_e:
+                    logger.exception(f"Failed to escalate errored ticket {ticket_id}")
             
             finally:
                 ticket_queue.task_done()
@@ -84,11 +116,13 @@ async def lifespan(app: FastAPI):
     global worker_task
     worker_task = asyncio.create_task(agent_worker())
     
-    # Load pending tickets
+    # Load pending tickets (open + investigating) - #15
     pending = await db.get_tickets(status="open")
-    for ticket in pending:
+    investigating = await db.get_tickets(status="investigating")  # #15
+    all_pending = pending + investigating
+    for ticket in all_pending:
         await ticket_queue.put(ticket["id"])
-    logger.info(f"Loaded {len(pending)} pending tickets")
+    logger.info(f"Loaded {len(all_pending)} pending/investigating tickets")
     
     yield
     
@@ -110,10 +144,10 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# CORS
+# #2: CORS - restrict to configured origins instead of "*"
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # TODO: restrict in production
+    allow_origins=settings.allowed_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -138,29 +172,32 @@ async def admin_page():
 # Email Functions
 # ============================================================================
 
+async def _send_email_sync(to: str, subject: str, body: str):
+    """Synchronous SMTP email send (called via asyncio.to_thread)"""
+    msg = MIMEMultipart("alternative")
+    msg["From"] = settings.smtp_from
+    msg["To"] = to
+    msg["Subject"] = subject
+    
+    text_part = MIMEText(body, "plain", "utf-8")
+    msg.attach(text_part)
+    
+    # Send (use SMTP_SSL for port 465, SMTP+starttls for 587)
+    if settings.smtp_port == 465:
+        with smtplib.SMTP_SSL(settings.smtp_host, settings.smtp_port) as server:
+            server.login(settings.smtp_user, settings.smtp_pass)
+            server.sendmail(settings.smtp_from, [to], msg.as_string())
+    else:
+        with smtplib.SMTP(settings.smtp_host, settings.smtp_port) as server:
+            server.starttls()
+            server.login(settings.smtp_user, settings.smtp_pass)
+            server.sendmail(settings.smtp_from, [to], msg.as_string())
+
+
 async def send_email(to: str, subject: str, body: str):
-    """Send email via SMTP"""
+    """Send email via SMTP - #13: wrapped in asyncio.to_thread to not block event loop"""
     try:
-        msg = MIMEMultipart("alternative")
-        msg["From"] = settings.smtp_from
-        msg["To"] = to
-        msg["Subject"] = subject
-        
-        # Plain text part
-        text_part = MIMEText(body, "plain", "utf-8")
-        msg.attach(text_part)
-        
-        # Send (use SMTP_SSL for port 465, SMTP+starttls for 587)
-        if settings.smtp_port == 465:
-            with smtplib.SMTP_SSL(settings.smtp_host, settings.smtp_port) as server:
-                server.login(settings.smtp_user, settings.smtp_pass)
-                server.sendmail(settings.smtp_from, [to], msg.as_string())
-        else:
-            with smtplib.SMTP(settings.smtp_host, settings.smtp_port) as server:
-                server.starttls()
-                server.login(settings.smtp_user, settings.smtp_pass)
-                server.sendmail(settings.smtp_from, [to], msg.as_string())
-        
+        await asyncio.to_thread(_send_email_sync, to, subject, body)
         logger.info(f"Email sent to {to}: {subject}")
     except Exception as e:
         logger.error(f"Failed to send email to {to}: {e}")
@@ -238,10 +275,13 @@ Agent 诊断结果:
 # Auth: Keycloak SSO (JWT verification)
 # ============================================================================
 
-KEYCLOAK_ISSUER = "https://sso.iiis.co:9443/realms/iiis"
+KEYCLOAK_ISSUER = settings.keycloak_issuer
 KEYCLOAK_JWKS_URL = f"{KEYCLOAK_ISSUER}/protocol/openid-connect/certs"
 _jwks_cache = None
 _jwks_cache_time = 0
+
+# Session expiry duration
+SESSION_EXPIRY_HOURS = 24
 
 
 async def _get_jwks():
@@ -252,6 +292,9 @@ async def _get_jwks():
     if _jwks_cache and (now - _jwks_cache_time) < 3600:  # Cache 1 hour
         return _jwks_cache
     try:
+        # verify=False: Keycloak uses a self-signed or internal cert on 9443.
+        # This is an internal service call within our infrastructure; TLS is
+        # used for transport encryption but the cert is not publicly trusted.
         async with httpx.AsyncClient(verify=False, timeout=10) as client:
             resp = await client.get(KEYCLOAK_JWKS_URL)
             _jwks_cache = resp.json()
@@ -275,21 +318,24 @@ async def verify_jwt_token(token: str) -> dict:
         if key_data.get("kid") == kid:
             public_key = jwt.algorithms.RSAAlgorithm.from_jwk(key_data)
             try:
+                # #8: Verify audience against our client ID
                 payload = jwt.decode(
                     token, public_key, algorithms=["RS256"],
-                    options={"verify_aud": False},  # Accept any audience
+                    audience=settings.keycloak_client_id,
                     issuer=KEYCLOAK_ISSUER
                 )
                 return payload
             except jwt.ExpiredSignatureError:
                 raise HTTPException(status_code=401, detail="Token expired")
+            except jwt.InvalidAudienceError:
+                raise HTTPException(status_code=401, detail="Invalid token audience")
             except jwt.InvalidTokenError as e:
                 raise HTTPException(status_code=401, detail=f"Invalid token: {e}")
 
     raise HTTPException(status_code=401, detail="No matching key for token")
 
 
-# Also keep simple password auth as fallback
+# Legacy session store: {token: {role, email, name, created_at, expires_at}}
 sessions = {}
 
 
@@ -305,14 +351,23 @@ async def get_current_user(authorization: str = Header(default=None)):
 
     # Try legacy session first
     if token in sessions:
-        return sessions[token]
+        session = sessions[token]
+        # #7: Check session expiry
+        expires_at = session.get("expires_at")
+        if expires_at and datetime.now() > expires_at:
+            del sessions[token]
+            raise HTTPException(status_code=401, detail="Session expired")
+        return session
 
     # Try Keycloak JWT
     try:
         claims = await verify_jwt_token(token)
+        email = claims.get("email", "")
+        # SSO users get role="admin" if their email is in admin_emails
+        role = "admin" if email in settings.admin_emails else "user"
         return {
-            "role": "user",
-            "email": claims.get("email", ""),
+            "role": role,
+            "email": email,
             "name": claims.get("preferred_username", claims.get("name", "")),
             "sub": claims.get("sub", ""),
         }
@@ -322,25 +377,93 @@ async def get_current_user(authorization: str = Header(default=None)):
         raise HTTPException(status_code=401, detail=f"Auth failed: {e}")
 
 
+async def get_current_user_from_token(token: str) -> dict:
+    """Authenticate from raw token string (used by SSE query param auth)"""
+    # Try legacy session first
+    if token in sessions:
+        session = sessions[token]
+        expires_at = session.get("expires_at")
+        if expires_at and datetime.now() > expires_at:
+            del sessions[token]
+            raise HTTPException(status_code=401, detail="Session expired")
+        return session
+
+    # Try Keycloak JWT
+    try:
+        claims = await verify_jwt_token(token)
+        email = claims.get("email", "")
+        role = "admin" if email in settings.admin_emails else "user"
+        return {
+            "role": role,
+            "email": email,
+            "name": claims.get("preferred_username", claims.get("name", "")),
+            "sub": claims.get("sub", ""),
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=401, detail=f"Auth failed: {e}")
+
+
+async def get_admin_user(user=Depends(get_current_user)):
+    """#1: Dependency that requires admin role"""
+    if user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required")
+    return user
+
+
 # ============================================================================
 # API Endpoints
 # ============================================================================
 
 @app.get("/api/health")
-async def health_check():
-    """Health check endpoint"""
-    pending_count = ticket_queue.qsize()
-    return {"status": "ok", "pending_tickets": pending_count}
+async def health_check(deep: bool = Query(default=False)):
+    """Health check endpoint. Use ?deep=true to check dependencies. (#20)"""
+    result = {
+        "status": "ok",
+        "pending_tickets": ticket_queue.qsize(),
+    }
 
+    if deep:
+        # Check SSH/kubectl connectivity
+        try:
+            stdout, stderr, code = await asyncio.wait_for(
+                ssh_manager.run_kubectl("version --client"),
+                timeout=5
+            )
+            result["kubectl"] = "ok" if code == 0 else f"error: {stderr[:200]}"
+        except asyncio.TimeoutError:
+            result["kubectl"] = "timeout"
+        except Exception as e:
+            result["kubectl"] = f"error: {str(e)}"
+
+        # Check Anthropic API reachability
+        try:
+            async with httpx.AsyncClient(
+                timeout=5.0,
+                # verify=False: Internal proxy p0.ai.iiis.co uses Let's Encrypt certs
+                # signed by cert-manager; skip verify only if self-signed scenario arises.
+                verify=True
+            ) as client:
+                resp = await client.get(f"{settings.anthropic_base_url}/health",
+                                        headers={"x-api-key": settings.anthropic_api_key})
+                result["anthropic"] = "ok" if resp.status_code < 500 else f"error: {resp.status_code}"
+        except Exception as e:
+            result["anthropic"] = f"error: {str(e)}"
+
+    return result
 
 
 async def check_duplicate_with_llm(new_title: str, new_desc: str, candidates: list[dict]) -> dict | None:
-    """Use Claude to determine if a new ticket is a duplicate of any candidate."""
+    """Use Claude to determine if a new ticket is a duplicate of any candidate.
+    #17: Uses AsyncAnthropic for non-blocking operation.
+    #19: Uses settings.agent_model instead of hardcoded model name.
+    """
     if not candidates:
         return None
     
     candidate_text = "\n".join([
-        f"- Ticket #{c['id']} ({c['status']}): {c['title']} — {c['description'][:200]}"
+        f"- Ticket #{c['id']} (category={c['category']}, status={c['status']}): {c['title']} — {c['description'][:200]}"
         for c in candidates
     ])
     
@@ -350,7 +473,7 @@ async def check_duplicate_with_llm(new_title: str, new_desc: str, candidates: li
 标题: {new_title}
 描述: {new_desc}
 
-最近10分钟内的同类工单:
+最近10分钟内的工单（包含不同类别）:
 {candidate_text}
 
 如果新工单和某个已有工单描述的是同一个问题（即使措辞不同），回复该工单的ID数字。
@@ -358,12 +481,14 @@ async def check_duplicate_with_llm(new_title: str, new_desc: str, candidates: li
 只回复一个数字，不要其他内容。"""
 
     try:
-        client = anthropic.Anthropic(
+        # #17: Use AsyncAnthropic
+        client = anthropic.AsyncAnthropic(
             api_key=settings.anthropic_api_key,
             base_url=settings.anthropic_base_url,
         )
-        resp = client.messages.create(
-            model="claude-sonnet-4-20250514",
+        # #19: Use settings.agent_model
+        resp = await client.messages.create(
+            model=settings.agent_model,
             max_tokens=20,
             messages=[{"role": "user", "content": prompt}],
         )
@@ -378,12 +503,40 @@ async def check_duplicate_with_llm(new_title: str, new_desc: str, candidates: li
         logger.warning(f"LLM duplicate check failed: {e}")
         return None
 
+
+def _check_rate_limit(email: str) -> bool:
+    """#11: Check per-user rate limit. Returns True if allowed, False if rate limited."""
+    import time
+    now = time.time()
+    window = 60.0  # 1 minute window
+    
+    # Clean up old timestamps
+    timestamps = _rate_limit_store.get(email, [])
+    timestamps = [t for t in timestamps if now - t < window]
+    
+    if len(timestamps) >= settings.max_tickets_per_minute:
+        _rate_limit_store[email] = timestamps
+        return False
+    
+    timestamps.append(now)
+    _rate_limit_store[email] = timestamps
+    return True
+
+
 @app.post("/api/tickets")
 async def create_ticket(ticket: TicketCreate, background_tasks: BackgroundTasks, user=Depends(get_current_user)):
     """Create a new ticket (requires SSO login). Checks for duplicates first."""
     try:
-        # Check for similar recent tickets (within 10 minutes) using Claude
-        candidates = await db.find_recent_candidates(ticket.category.value, minutes=10)
+        # #11: Rate limiting per user
+        user_email = user.get("email", ticket.user_email)
+        if not _check_rate_limit(user_email):
+            raise HTTPException(
+                status_code=429,
+                detail=f"Rate limit exceeded: max {settings.max_tickets_per_minute} tickets per minute"
+            )
+
+        # #12: Check for similar recent tickets in ALL categories (not just same category)
+        candidates = await db.find_recent_candidates_all(minutes=10)
         similar = await check_duplicate_with_llm(ticket.title, ticket.description, candidates) if candidates else None
         
         # Create the ticket first
@@ -424,17 +577,35 @@ async def create_ticket(ticket: TicketCreate, background_tasks: BackgroundTasks,
             "queue_total": queue_info["total_in_queue"],
         }
     
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("Failed to create ticket")
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/api/tickets/{ticket_id}/stream")
-async def stream_ticket(ticket_id: int, request: Request):
-    """SSE stream of agent diagnostic events for a ticket"""
+async def stream_ticket(
+    ticket_id: int,
+    request: Request,
+    token: str = Query(default=None),  # #3: Accept token as query param for SSE
+):
+    """SSE stream of agent diagnostic events for a ticket.
+    #3: Auth via ?token=xxx query param (SSE doesn't support Authorization header easily).
+    """
+    # #3: Authenticate and authorize
+    if not token:
+        raise HTTPException(status_code=401, detail="Token required as ?token=xxx query param")
+    
+    user = await get_current_user_from_token(token)
+    
     ticket = await db.get_ticket(ticket_id)
     if not ticket:
         raise HTTPException(status_code=404, detail="Ticket not found")
+    
+    # #3: Check user owns the ticket or is admin
+    if user.get("role") != "admin" and ticket.get("user_email") != user.get("email"):
+        raise HTTPException(status_code=403, detail="Access denied")
 
     q = subscribe(ticket_id)
 
@@ -484,7 +655,14 @@ async def login(req: LoginRequest):
     if req.password == settings.auth_password:
         import secrets
         session_id = secrets.token_urlsafe(32)
-        sessions[session_id] = {"role": "admin", "created_at": datetime.now(), "name": "admin"}
+        # #7: Add expires_at to session
+        sessions[session_id] = {
+            "role": "admin",
+            "created_at": datetime.now(),
+            "expires_at": datetime.now() + timedelta(hours=SESSION_EXPIRY_HOURS),
+            "name": "admin",
+            "email": settings.admin_email,
+        }
         return {"session_id": session_id}
     else:
         raise HTTPException(status_code=401, detail="Invalid password")
@@ -498,7 +676,8 @@ async def sso_config():
         "authorization_endpoint": f"{KEYCLOAK_ISSUER}/protocol/openid-connect/auth",
         "token_endpoint": f"{KEYCLOAK_ISSUER}/protocol/openid-connect/token",
         "client_id": settings.keycloak_client_id,
-        "redirect_uri": f"https://p0.ai.iiis.co:9445/static/callback.html",
+        # #18: Use settings.public_url instead of hardcoded value
+        "redirect_uri": f"{settings.public_url}/static/callback.html",
         "scope": "openid email profile"
     }
 
@@ -554,7 +733,7 @@ async def list_tickets(
     status: str | None = None,
     limit: int = 100,
     offset: int = 0,
-    _user=Depends(get_current_user)
+    _user=Depends(get_admin_user)  # #1: require admin role
 ):
     """List tickets (admin only)"""
     tickets = await db.get_tickets(status, limit, offset)
@@ -562,7 +741,7 @@ async def list_tickets(
 
 
 @app.get("/api/admin/tickets/{ticket_id}", response_model=TicketDetailResponse)
-async def get_ticket_detail(ticket_id: int, _user=Depends(get_current_user)):
+async def get_ticket_detail(ticket_id: int, _user=Depends(get_admin_user)):  # #1
     """Get ticket with full event history (admin only)"""
     ticket = await db.get_ticket(ticket_id)
     if not ticket:
@@ -577,7 +756,7 @@ async def get_ticket_detail(ticket_id: int, _user=Depends(get_current_user)):
 
 
 @app.get("/api/admin/stats", response_model=AdminStats)
-async def get_stats(_user=Depends(get_current_user)):
+async def get_stats(_user=Depends(get_admin_user)):  # #1
     """Get statistics (admin only)"""
     stats = await db.get_stats()
     return AdminStats(**stats)

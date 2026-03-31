@@ -27,6 +27,9 @@ async def check_litellm_health() -> dict:
     """Check LiteLLM router health - tries /health first, falls back to /v1/models"""
     result = {}
     try:
+        # verify=False: LiteLLM router uses an internal cert on router.ai.iiis.co:9443.
+        # This is an internal infrastructure call; TLS provides transport encryption
+        # but the certificate is not publicly CA-signed. (#4)
         async with httpx.AsyncClient(timeout=15.0, verify=False) as client:
             headers = {"Authorization": f"Bearer {settings.litellm_master_key}"}
             # Try /health first
@@ -66,6 +69,7 @@ async def check_litellm_health() -> dict:
 async def check_litellm_models() -> dict:
     """List available models from LiteLLM"""
     try:
+        # verify=False: internal LiteLLM endpoint with self-signed cert (#4)
         async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
             resp = await client.get(
                 f"{settings.litellm_proxy_url}/v1/models",
@@ -374,20 +378,18 @@ async def check_k8s_deployment(namespace: str, deployment_name: str = "") -> dic
 
 
 async def run_kubectl_readonly(command: str) -> dict:
-    """Run a read-only kubectl command (get, describe, top, logs only)"""
-    # Whitelist safe subcommands
-    allowed_prefixes = ["get ", "describe ", "top ", "logs ", "version"]
+    """Run a read-only kubectl command (get, describe, top, logs only).
+    #5: Delegates to ssh_manager.run_kubectl_readonly which validates the
+    subcommand against a whitelist and uses shell=False to prevent injection.
+    """
     command = command.strip()
-    
-    if not any(command.startswith(p) for p in allowed_prefixes):
-        return {"status": "error", "error": f"Only read-only commands allowed: {', '.join(allowed_prefixes)}"}
-    
-    # Block dangerous flags
+    # #5: Block dangerous flags regardless (defense in depth)
     dangerous = ["--force", "--grace-period=0", "delete", "exec", "apply", "patch", "edit"]
     if any(d in command for d in dangerous):
         return {"status": "error", "error": "Dangerous flags/subcommands not allowed"}
     
-    stdout, stderr, code = await ssh_manager.run_kubectl(command)
+    # #5: Use validated method that checks first arg against whitelist
+    stdout, stderr, code = await ssh_manager.run_kubectl_readonly(command)
     
     if code != 0:
         return {"status": "error", "error": stderr[:2000]}
@@ -571,15 +573,13 @@ async def send_notification(subject: str, body: str) -> dict:
 
 
 async def run_ssh_on_node(node_name: str, command: str) -> dict:
-    """Run a command on a K8s cluster node via SSH jump host (read-only commands only)"""
-    # Whitelist safe commands
-    allowed_prefixes = ["nvidia-smi", "dmesg", "uptime", "free", "df", "cat /proc", "ip addr", "top -bn1", "ps aux", "lsblk"]
+    """Run a command on a K8s cluster node via SSH jump host (read-only commands only).
+    #6: Command validation and injection prevention delegated to ssh_manager.run_ssh
+    which validates first token against whitelist and uses shell=False locally.
+    """
     command = command.strip()
 
-    if not any(command.startswith(p) for p in allowed_prefixes):
-        return {"status": "error", "error": f"Only read-only commands allowed: {', '.join(allowed_prefixes)}"}
-
-    # Block dangerous patterns
+    # #6: Block dangerous shell meta-characters as a defense-in-depth layer
     dangerous = [";", "&&", "||", "|", ">", "<", "`", "$(", "rm ", "kill", "reboot", "shutdown"]
     if any(d in command for d in dangerous):
         return {"status": "error", "error": "Dangerous characters/commands not allowed"}
@@ -588,6 +588,7 @@ async def run_ssh_on_node(node_name: str, command: str) -> dict:
     if not re.match(r'^n\d{2,3}$', node_name):
         return {"status": "error", "error": "Invalid node name (expected n02-n57)"}
 
+    # #6: ssh_manager.run_ssh validates command first token against whitelist
     stdout, stderr, code = await ssh_manager.run_ssh(node_name, command)
 
     if code != 0:

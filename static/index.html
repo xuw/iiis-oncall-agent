@@ -258,8 +258,56 @@ function logout() {
     localStorage.removeItem('oncall_token');
     localStorage.removeItem('oncall_user');
     localStorage.removeItem('oncall_id_token');
+    localStorage.removeItem('oncall_refresh_token');
     token = null; user = null;
     location.reload();
+}
+
+// #14: Token refresh - call before API requests when token is near expiry
+async function refreshTokenIfNeeded() {
+    if (!token) return;
+    try {
+        // Check expiry from JWT payload
+        const parts = token.split('.');
+        if (parts.length !== 3) return; // legacy session token, no expiry check
+        const payload = JSON.parse(atob(parts[1]));
+        const exp = payload.exp;
+        if (!exp) return;
+        const now = Math.floor(Date.now() / 1000);
+        // Refresh if within 60 seconds of expiry
+        if (exp - now > 60) return;
+        
+        const refreshToken = localStorage.getItem('oncall_refresh_token');
+        if (!refreshToken) return;
+        
+        const cfgResp = await fetch('/api/sso/config');
+        const cfg = await cfgResp.json();
+        
+        const resp = await fetch(cfg.token_endpoint, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+            body: new URLSearchParams({
+                grant_type: 'refresh_token',
+                client_id: cfg.client_id,
+                refresh_token: refreshToken,
+            })
+        });
+        
+        if (!resp.ok) {
+            // Refresh failed, redirect to login
+            logout();
+            return;
+        }
+        
+        const tokens = await resp.json();
+        token = tokens.access_token;
+        localStorage.setItem('oncall_token', token);
+        if (tokens.refresh_token) {
+            localStorage.setItem('oncall_refresh_token', tokens.refresh_token);
+        }
+    } catch(e) {
+        console.warn('Token refresh failed:', e);
+    }
 }
 
 function showFormView() {
@@ -311,7 +359,8 @@ function startDiagStream(ticketId) {
     document.getElementById('diag-status').className = 'diag-status investigating';
     document.getElementById('diag-status').innerHTML = '<span class="spinner"></span>诊断中';
 
-    const es = new EventSource(`/api/tickets/${ticketId}/stream`);
+    // #3: Pass token as query param since SSE EventSource doesn't support headers
+    const es = new EventSource(`/api/tickets/${ticketId}/stream?token=${encodeURIComponent(token)}`);
     es.onmessage = (e) => {
         const msg = JSON.parse(e.data);
         handleSSEEvent(msg);

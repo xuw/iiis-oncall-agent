@@ -227,7 +227,8 @@ class Agent:
     """Agent engine that handles ticket diagnosis and repair"""
     
     def __init__(self):
-        self.client = anthropic.Anthropic(
+        # #17: Use AsyncAnthropic for non-blocking async API calls
+        self.client = anthropic.AsyncAnthropic(
             api_key=settings.anthropic_api_key,
             base_url=settings.anthropic_base_url,
         )
@@ -269,9 +270,9 @@ class Agent:
             for iteration in range(settings.max_iterations):
                 logger.info(f"Ticket {ticket_id} iteration {iteration + 1}")
                 
-                # Call Claude API
-                response = self.client.messages.create(
-                    model="claude-sonnet-4-20250514",
+                # Call Claude API (#17: await async client, #19: use settings.agent_model)
+                response = await self.client.messages.create(
+                    model=settings.agent_model,
                     max_tokens=4096,
                     system=SYSTEM_PROMPT,
                     messages=messages,

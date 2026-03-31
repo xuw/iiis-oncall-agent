@@ -16,7 +16,9 @@ class Settings(BaseSettings):
     # Auth
     auth_password: str
     keycloak_issuer: str = "https://sso.iiis.co:9443/realms/iiis"
-    keycloak_client_id: str = "litellm"
+    keycloak_client_id: str = "oncall"
+    # SSO users with these emails get role="admin" (comma-separated or list)
+    admin_emails: list[str] = []
     
     # SSH
     ssh_key_path: str = "/home/ec2-user/.ssh/iiis_ai"
@@ -39,6 +41,15 @@ class Settings(BaseSettings):
     max_iterations: int = 100
     tool_timeout: int = 30
     ticket_timeout: int = 300  # 5 min
+    
+    # Agent model (#19: configurable instead of hardcoded)
+    agent_model: str = "claude-sonnet-4-20250514"
+    
+    # CORS allowed origins (#2)
+    allowed_origins: list[str] = ["https://p0.ai.iiis.co:9445"]
+    
+    # Public URL used in SSO redirect_uri (#18)
+    public_url: str = "https://p0.ai.iiis.co:9445"
     
     # Database
     db_path: str = "oncall.db"

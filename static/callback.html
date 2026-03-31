@@ -37,6 +37,10 @@
         const tokens = await tokenResp.json();
         localStorage.setItem('oncall_token', tokens.access_token);
         localStorage.setItem('oncall_id_token', tokens.id_token || '');
+        // #14: Store refresh_token for silent renewal
+        if (tokens.refresh_token) {
+            localStorage.setItem('oncall_refresh_token', tokens.refresh_token);
+        }
         
         // Decode user info from token
         const payload = JSON.parse(atob(tokens.access_token.split('.')[1]));

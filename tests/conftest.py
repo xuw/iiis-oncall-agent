@@ -41,6 +41,7 @@ def mock_settings(monkeypatch):
         auth_password="test-password",
         keycloak_issuer="https://test.sso",
         keycloak_client_id="test-client",
+        admin_emails=["admin@iiis.edu.cn"],
         ssh_key_path="/tmp/test-key",
         ssh_jump_host="test@jump",
         ssh_jump_port=22,
@@ -52,6 +53,8 @@ def mock_settings(monkeypatch):
         admin_email="admin@test",
         max_iterations=10,
         tool_timeout=5,
+        ticket_timeout=30,
+        max_tickets_per_minute=5,
         db_path=os.environ.get('DB_PATH', 'test.db')
     )
     

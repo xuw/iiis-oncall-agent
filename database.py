@@ -176,6 +176,30 @@ async def find_recent_candidates(category: str, minutes: int = 10) -> list[dict]
         return [dict(row) for row in rows]
 
 
+async def find_recent_candidates_all(minutes: int = 10) -> list[dict]:
+    """#12: Find recent non-duplicate tickets across ALL categories.
+    Same-category tickets are ordered first so LLM can weight them higher,
+    but cross-category duplicates (e.g. 'litellm down' vs 'claude timeout')
+    are also surfaced so the LLM can decide.
+    """
+    # #16: SQLite connection pooling note:
+    # aiosqlite opens a new connection per context manager call.
+    # For SQLite, this is acceptable — WAL mode allows concurrent reads and
+    # a single writer, so per-request connections are fine and safe.
+    # Full connection pooling (e.g. SQLAlchemy pool) is not needed for SQLite.
+    async with get_db() as conn:
+        cursor = await conn.execute(
+            """SELECT * FROM tickets 
+               WHERE status != 'duplicate'
+               AND created_at >= datetime('now', ?)
+               ORDER BY created_at DESC
+               LIMIT 20""",
+            (f'-{minutes} minutes',)
+        )
+        rows = await cursor.fetchall()
+        return [dict(row) for row in rows]
+
+
 async def mark_duplicate(ticket_id: int, original_id: int):
     """Mark a ticket as duplicate of another"""
     async with get_db() as conn:
